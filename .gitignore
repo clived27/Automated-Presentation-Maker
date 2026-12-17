@@ -20,7 +20,8 @@ __pycache__/
 *.pyo
 *.pyd
 .Python
-backend/venv/
+venv/
+.venv/
 *.egg-info/
 .eggs/
 
