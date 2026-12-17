@@ -44,13 +44,11 @@ import traceback
 import datetime
 from http.server import BaseHTTPRequestHandler
 from typing import Optional
-from urllib.parse import urlparse, parse_qs, unquote
 
 import requests
 from pptx import Presentation
 from pptx.util import Pt, Emu
 from lxml import etree
-from pypdf import PdfWriter, PdfReader
 
 
 # ---------------------------------------------------------------------------
@@ -1050,109 +1048,6 @@ def generate_presentation(
 
 
 # ---------------------------------------------------------------------------
-# Chord PDF merging (server-side — bypasses all browser CORS/binary issues)
-# ---------------------------------------------------------------------------
-
-_DRIVE_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/124.0 Safari/537.36"
-    ),
-    "Accept": "application/pdf,*/*;q=0.8",
-}
-
-
-def _drive_download_url(view_url: str) -> str:
-    """
-    Convert any Google Drive sharing / view URL to a direct download URL.
-    Supports:
-      https://drive.google.com/file/d/FILE_ID/view
-      https://drive.google.com/open?id=FILE_ID
-      https://drive.google.com/uc?id=FILE_ID  (already a download-ish URL)
-    """
-    import re
-    m = re.search(r'/d/([a-zA-Z0-9_-]+)', view_url)
-    if not m:
-        m = re.search(r'[?&]id=([a-zA-Z0-9_-]+)', view_url)
-    if m:
-        return f"https://drive.google.com/uc?export=download&id={m.group(1)}"
-    return view_url  # Not a Drive URL — pass through
-
-
-def _fetch_pdf_bytes(session: requests.Session, url: str) -> bytes:
-    """
-    Fetch PDF bytes from *url* using *session*, handling Google Drive's
-    virus-scan confirmation page automatically.
-    Raises ValueError if the final response is not a valid PDF.
-    """
-    resp = session.get(url, headers=_DRIVE_HEADERS, timeout=30, allow_redirects=True)
-    resp.raise_for_status()
-
-    # If Google returns HTML (virus-scan warning), extract confirm token and retry
-    if resp.content[:4] != b"%PDF":
-        confirm_token = "t"  # works for most small public files
-        for key, value in resp.cookies.items():
-            if "download_warning" in key.lower():
-                confirm_token = value
-                break
-        sep = "&" if "?" in url else "?"
-        confirmed = f"{url}{sep}confirm={confirm_token}"
-        print(f"[merge-chords] Retrying with confirm={confirm_token}", flush=True)
-        resp = session.get(confirmed, headers=_DRIVE_HEADERS, timeout=30, allow_redirects=True)
-        resp.raise_for_status()
-
-    if resp.content[:4] != b"%PDF":
-        snippet = resp.content[:120].decode("utf-8", errors="replace")
-        raise ValueError(
-            f"Response is not a PDF (starts with: {snippet!r}). "
-            "Make sure the file is shared as 'Anyone with the link can view'."
-        )
-
-    return resp.content
-
-
-def merge_chord_pdfs(sections: list) -> io.BytesIO:
-    """
-    Download every chord PDF in *sections* order and merge them into one PDF.
-
-    *sections* is a list of {"name": str, "url": str} dicts.
-    Returns an in-memory BytesIO buffer of the merged PDF.
-    Raises RuntimeError if no valid PDFs could be loaded.
-    """
-    writer = PdfWriter()
-    session = requests.Session()
-    errors = []
-
-    for entry in sections:
-        name = entry.get("name", "?")
-        raw_url = entry.get("url", "").strip()
-        if not raw_url:
-            continue
-        dl_url = _drive_download_url(raw_url)
-        print(f"[merge-chords] Fetching '{name}': {dl_url[:80]}", flush=True)
-        try:
-            pdf_bytes = _fetch_pdf_bytes(session, dl_url)
-            reader = PdfReader(io.BytesIO(pdf_bytes))
-            for page in reader.pages:
-                writer.add_page(page)
-            print(f"[merge-chords] '{name}' — {len(reader.pages)} page(s) added", flush=True)
-        except Exception as exc:
-            errors.append(f"{name}: {exc}")
-            print(f"[merge-chords] SKIP '{name}': {exc}", flush=True)
-
-    if writer.get_num_pages() == 0:
-        raise RuntimeError(
-            "No chord PDFs could be loaded.\n" + "\n".join(errors)
-        )
-
-    buf = io.BytesIO()
-    writer.write(buf)
-    buf.seek(0)
-    return buf
-
-
-# ---------------------------------------------------------------------------
 # HTTP handler — Vercel-compatible + local http.server
 # ---------------------------------------------------------------------------
 
@@ -1168,112 +1063,7 @@ class handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):  # noqa: N802
-        parsed = urlparse(self.path)
-
-        if parsed.path in ("/proxy-pdf", "/api/proxy-pdf"):
-            self._handle_proxy_pdf(parse_qs(parsed.query))
-        else:
-            self._send_text(200, "generate-ppt is running. POST JSON to /generate-ppt.")
-
-    def _handle_proxy_pdf(self, params: dict):
-        """
-        Server-side PDF proxy: fetches a remote PDF URL and returns the bytes.
-        Sidesteps browser CORS restrictions; all Google Drive traffic is
-        server-to-server.
-
-        Handles Google Drive's virus-scan confirmation page by:
-          1. Making an initial request with a Session (captures cookies).
-          2. If the response is HTML and a 'download_warning' cookie exists,
-             re-requesting with confirm=t to bypass the interstitial.
-          3. Validating the %%PDF magic bytes before sending to the client.
-        """
-        raw_url = params.get("url", [""])[0].strip()
-        if not raw_url:
-            self._send_json_error(400, "Missing 'url' query parameter")
-            return
-
-        target_url = unquote(raw_url)
-        print(f"[proxy-pdf] Fetching: {target_url[:100]}", flush=True)
-
-        _HEADERS = {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0 Safari/537.36"
-            ),
-            "Accept": "application/pdf,*/*;q=0.8",
-        }
-
-        try:
-            session = requests.Session()
-
-            # --- First attempt ---
-            resp = session.get(
-                target_url, headers=_HEADERS, timeout=30, allow_redirects=True
-            )
-            resp.raise_for_status()
-
-            content_type = resp.headers.get("Content-Type", "")
-
-            # --- Handle Google Drive confirmation page ---
-            # For files > ~25 MB Google returns an HTML page with a warning cookie.
-            # We detect this either via Content-Type or by checking the magic bytes.
-            is_html = "text/html" in content_type
-            is_pdf_bytes = resp.content[:4] == b"%PDF"
-
-            if is_html or not is_pdf_bytes:
-                # Try to extract the confirmation token from cookies
-                confirm_token = None
-                for key, value in resp.cookies.items():
-                    if "download_warning" in key.lower():
-                        confirm_token = value
-                        break
-
-                if not confirm_token:
-                    # Fallback: try confirm=t which works for most public files
-                    confirm_token = "t"
-
-                sep = "&" if "?" in target_url else "?"
-                confirmed_url = f"{target_url}{sep}confirm={confirm_token}"
-                print(f"[proxy-pdf] Retrying with confirm token: {confirm_token}", flush=True)
-
-                resp = session.get(
-                    confirmed_url, headers=_HEADERS, timeout=30, allow_redirects=True
-                )
-                resp.raise_for_status()
-
-            # --- Final magic-byte validation ---
-            if resp.content[:4] != b"%PDF":
-                snippet = resp.content[:200].decode("utf-8", errors="replace")
-                print(f"[proxy-pdf] Non-PDF response snippet: {snippet}", flush=True)
-                self._send_json_error(
-                    502,
-                    "Google Drive did not return a PDF. "
-                    "Ensure the file is shared as 'Anyone with the link can view' "
-                    "and the chord_link column contains a valid Google Drive URL.",
-                )
-                return
-
-            data = resp.content
-            print(f"[proxy-pdf] OK — {len(data):,} bytes", flush=True)
-
-            self.send_response(200)
-            self.send_header("Content-Type", "application/pdf")
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Content-Disposition", "inline")
-            self._cors_headers()
-            self.end_headers()
-            self.wfile.write(data)
-
-        except requests.HTTPError as exc:
-            msg = f"Remote server returned an error fetching the PDF: {exc}"
-            print(f"[proxy-pdf] ERROR: {msg}", flush=True)
-            self._send_json_error(502, msg)
-        except Exception:
-            tb = traceback.format_exc()
-            print(f"[proxy-pdf] TRACEBACK:\n{tb}", flush=True)
-            self._send_json_error(500, f"Proxy failed: {tb}")
-
+        self._send_text(200, "generate-ppt is running. POST JSON to /generate-ppt.")
 
     def do_POST(self):  # noqa: N802
         length = int(self.headers.get("Content-Length", 0))
@@ -1285,14 +1075,7 @@ class handler(BaseHTTPRequestHandler):
             self._send_json_error(400, f"Invalid JSON: {exc}")
             return
 
-        # ---- Route by body content (immune to proxy path rewriting) --------
-        # merge-chords requests send { "sections": [{name, url}] } — no template_url
-        # generate-ppt requests always include template_url
-        if "template_url" not in body:
-            self._handle_merge_chords(body)
-            return
-
-        # ---- Default: generate PPT ----------------------------------------
+        # ---- Generate PPT -------------------------------------------------
         template_url    = body.get("template_url", "").strip()
         date            = body.get("date", "")
         sections        = body.get("sections", [])
@@ -1343,42 +1126,6 @@ class handler(BaseHTTPRequestHandler):
         )
         date_str = datetime.date.today().strftime("%d-%m")
         self.send_header("Content-Disposition", f'attachment; filename="{date_str}.pptx"')
-        self.send_header("Content-Length", str(len(data)))
-        self._cors_headers()
-        self.end_headers()
-        self.wfile.write(data)
-
-    # ------------------------------------------------------------------
-    def _handle_merge_chords(self, body: dict):
-        """
-        POST /merge-chords handler.
-        Accepts { "sections": [{"name": str, "url": str}, ...] },
-        downloads and merges all chord PDFs server-side using pypdf,
-        and returns the combined PDF binary.
-        """
-        sections = body.get("sections", [])
-        if not sections:
-            self._send_json_error(400, "No sections provided.")
-            return
-
-        print(f"[merge-chords] Merging {len(sections)} chord sheet(s)", flush=True)
-        try:
-            buf  = merge_chord_pdfs(sections)
-            data = buf.read()
-        except RuntimeError as exc:
-            self._send_json_error(502, str(exc))
-            return
-        except Exception:
-            tb = traceback.format_exc()
-            print(f"[merge-chords] TRACEBACK:\n{tb}", flush=True)
-            self._send_json_error(500, f"Chord merge failed:\n{tb}")
-            return
-
-        print(f"[merge-chords] Done — {len(data):,} bytes", flush=True)
-        self.send_response(200)
-        self.send_header("Content-Type", "application/pdf")
-        date_str = datetime.date.today().strftime("%d-%m")
-        self.send_header("Content-Disposition", f'attachment; filename="{date_str}.pdf"')
         self.send_header("Content-Length", str(len(data)))
         self._cors_headers()
         self.end_headers()
