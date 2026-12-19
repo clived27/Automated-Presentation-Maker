@@ -44,3 +44,20 @@ npm install
 npm run dev
 ```
 Vite automatically proxies `/api/*` requests to `http://localhost:8000`.
+
+## Vercel deployment
+
+Use the repository root as the Vercel Root Directory so the deployment includes
+both `api/generate-ppt.py` and the frontend. Use the build command and output
+directory from `vercel.json`. Vercel serves the single page at `/` and the
+Python function at `/api/generate-ppt` through file-based routing.
+
+To check a deployment without generating a deck, send an empty JSON object.
+
+```bash
+curl -i -H 'Content-Type: application/json' -d '{}' https://liturgo.vercel.app/api/generate-ppt
+```
+
+Expect HTTP 400 with `Missing required field: template_url`. A 405 or HTML
+response means the request did not reach the expected POST handler. Check
+that the deployment lists the Python function and uses the repository root.
