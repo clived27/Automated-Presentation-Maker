@@ -1,3 +1,4 @@
+import { generationError } from './lib/generationError'
 import { useState, useEffect, useCallback, useMemo } from 'react'
 import { supabase } from './lib/supabaseClient'
 import {
@@ -185,9 +186,9 @@ export default function App() {
           sections:        buildSectionsPayload(activeSections, selections, hymns),
         }),
       })
-      if (!response.ok) {
-        const err = await response.json().catch(() => ({ error: response.statusText }))
-        throw new Error(err.error ?? `Server error ${response.status}`)
+      if (!response.ok) throw await generationError(response)
+      if (/text\/html|application\/json/i.test(response.headers.get('content-type'))) {
+        throw new Error('The API returned a page or JSON instead of a PowerPoint file. Check the API route.')
       }
       const blob = await response.blob()
       const url  = URL.createObjectURL(blob)

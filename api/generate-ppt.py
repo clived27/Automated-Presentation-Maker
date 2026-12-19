@@ -36,6 +36,7 @@ Slide mapping (0-indexed):
   9  = Recessional
 """
 
+from zipfile import BadZipFile
 import copy
 import json
 import io
@@ -471,6 +472,12 @@ def _duplicate_slide(prs: Presentation, slide_index: int):
 # Section slide filling
 # ---------------------------------------------------------------------------
 
+def _fill_title(slide, song):
+    for shape in slide.shapes:
+        if shape.has_text_frame:
+            _replace_text_in_frame(shape.text_frame, "{{TITLE}}", song.get("title") or "")
+
+
 def _fill_section_slide(prs: Presentation, slide_index: int, song: dict):
     """
     Fill a Mass-section slide with the song's lyrics, duplicating the slide
@@ -500,6 +507,7 @@ def _fill_section_slide(prs: Presentation, slide_index: int, song: dict):
 
     # Find the lyrics shape index BEFORE modifying anything
     original_slide    = prs.slides[slide_index]
+    _fill_title(original_slide, song)
     lyrics_shape_idx  = None
     shapes_list       = list(original_slide.shapes)
 
@@ -547,64 +555,6 @@ def _fill_section_slide(prs: Presentation, slide_index: int, song: dict):
             )
 
     return lyrics_shape_idx  # Returned so optional followers can reuse this shape index
-
-
-# ---------------------------------------------------------------------------
-# Optional-hymn insertion helper  (dynamic templates with isOptional slots)
-# ---------------------------------------------------------------------------
-
-def _fill_optional_slide(
-    prs: Presentation,
-    after_idx: int,
-    lyrics_shape_idx: int,
-    song: dict,
-) -> int:
-    """
-    Insert slides for an optional / extra hymn immediately AFTER *after_idx*.
-
-    Because we duplicate the slide that already sits at *after_idx* (which has
-    the same visual layout as the section template), every prayer or baked-in
-    slide that follows is shifted down automatically — no extra offset maths
-    needed beyond incrementing slide_offset in the caller.
-
-    *lyrics_shape_idx* is the shape-list index of the lyrics text box
-    (returned by _fill_section_slide from the primary hymn above).
-
-    Returns the number of slides inserted (0 when no lyrics are provided).
-    """
-    lyrics      = song.get("lyrics", [])
-    chorus_text = ""
-    verses: list[str] = []
-
-    for item in lyrics:
-        label = item.get("label", "").lower()
-        text  = item.get("text",  "").strip()
-        if "chorus" in label:
-            chorus_text = text
-        elif text:
-            verses.append(text)
-
-    if not verses and chorus_text:
-        verses      = [chorus_text]
-        chorus_text = ""
-
-    if not verses:
-        return 0   # Nothing to insert
-
-    # For each verse: duplicate the slide that currently ends at (after_idx + i),
-    # which grows by 1 per iteration as we keep inserting.
-    slides_inserted = 0
-    for i, verse_text in enumerate(verses):
-        src_pos = after_idx + i        # slide to clone (shifts each iteration)
-        new_pos = after_idx + i + 1    # position of the fresh clone
-        _duplicate_slide(prs, src_pos)
-        new_slide  = prs.slides[new_pos]
-        new_shapes = list(new_slide.shapes)
-        if lyrics_shape_idx < len(new_shapes):
-            _set_frame_text(new_shapes[lyrics_shape_idx], verse_text, chorus_text)
-        slides_inserted += 1
-
-    return slides_inserted
 
 
 # ---------------------------------------------------------------------------
@@ -774,6 +724,7 @@ def _fill_section_slide_fixed(
 
     # Locate the {{LYRICS}} shape on the base slide
     original_slide   = prs.slides[base_slide_index]
+    _fill_title(original_slide, song)
     lyrics_shape_idx = None
     for idx, shape in enumerate(original_slide.shapes):
         if shape.has_text_frame and _frame_contains(shape.text_frame, "{{LYRICS}}"):
@@ -792,12 +743,6 @@ def _fill_section_slide_fixed(
             list(original_slide.shapes)[lyrics_shape_idx].text_frame, "{{LYRICS}}", ""
         )
         return 1
-
-    # Replace {{TITLE}} on the slide if present
-    title_text = song.get("title", "")
-    for shape in original_slide.shapes:
-        if shape.has_text_frame and _frame_contains(shape.text_frame, "{{TITLE}}"):
-            _replace_text_in_frame(shape.text_frame, "{{TITLE}}", title_text)
 
     # Separate chorus from verses, then combine chorus into each verse BEFORE
     # paginating.  Paginating chorus as a standalone item causes it to land on
@@ -856,137 +801,48 @@ def _generate_dynamic(
     chars_per_line: int  = _CHARS_PER_LINE,
     lines_per_slide: int = _LINES_PER_SLIDE,
 ):
-    """
-    Process slides in forward order based on the template's structure JSON.
-    Tracks a running slide_offset that grows whenever extra slides are
-    inserted for long hymns, keeping all subsequent indices correct.
-
-    Prayer slides are baked into the template and are never touched.
-
-    formatting_mode:
-      'auto_fit'    — use _fill_section_slide: auto-shrink font, one slide per
-                       verse with chorus repeated (Infant Jesus style).
-      'fixed_split' — use _fill_section_slide_fixed: 65pt constant font,
-                       text split across duplicate slides (St. Pius style).
-    """
-    slide_offset          = 0
-    last_lyrics_shape_idx = None   # Shape index of lyrics box in the last filled hymn
-    next_insert_pos       = None   # Index just AFTER the last filled hymn's last slide
-
-    total_slides = len(prs.slides)
-    print(
-        f"[dynamic] START  total_slides={total_slides}  "
-        f"structure_items={len(structure)}  "
-        f"section_map_keys={sorted(section_map.keys())}",
-        flush=True,
-    )
-
+    """Fill groups from the end so inserted slides never shift pending indices."""
+    groups = {}
+    base = None
     for item in structure:
-        item_type   = item.get("type")
-        is_optional = item.get("isOptional", False)
+        if item.get("type") != "hymn":
+            continue
+        label = item.get("label", "").strip()
+        song = section_map.get(label.lower(), {})
+        index = item.get("slide_index")
+        if item.get("isOptional") or index is None:
+            if base is not None and any(
+                line.get("text", "").strip() for line in song.get("lyrics", [])
+            ):
+                groups[base].append(song)
+            continue
 
-        if item_type in ("cover", "prayer"):
-            # Baked-in slides — do not modify
-            pass
+        if isinstance(index, str) and index.strip().isdecimal():
+            index = int(index)
+        if type(index) is not int or not 0 <= index < len(prs.slides):
+            raise TemplateError(f"Invalid slide index for {label}. Check the template structure.")
+        base = index
+        groups.setdefault(base, []).append(song)
 
-        elif item_type == "hymn":
-            label = item.get("label", "")
-            song  = section_map.get(label.lower(), {})
-
-            # --------------------------------------------------------------
-            # OPTIONAL hymn — INSERT after the previous hymn (no fixed index)
-            # Prayer slides shift down automatically as we insert.
-            # --------------------------------------------------------------
-            if is_optional:
-                lyrics     = song.get("lyrics", [])
-                has_lyrics = any(it.get("text", "").strip() for it in lyrics)
-
-                if not has_lyrics or last_lyrics_shape_idx is None or next_insert_pos is None:
-                    print(
-                        f"[dynamic] SKIP optional '{label}' — "
-                        f"{'no hymn selected' if not has_lyrics else 'no reference slide yet'}",
-                        flush=True,
-                    )
-                    continue
-
-                slides_inserted = _fill_optional_slide(
-                    prs, next_insert_pos - 1, last_lyrics_shape_idx, song
-                )
-                slide_offset    += slides_inserted
-                next_insert_pos += slides_inserted
-                print(
-                    f"[dynamic] optional '{label}' → inserted {slides_inserted} slide(s)  "
-                    f"offset_now={slide_offset}  total_slides_now={len(prs.slides)}",
-                    flush=True,
-                )
-                continue
-
-            # --------------------------------------------------------------
-            # REQUIRED hymn — fill at the fixed slide index from structure JSON
-            # --------------------------------------------------------------
-            slide_index = item.get("slide_index")
-            if slide_index is None:
-                # Safety net: slide_index is null but isOptional was not set.
-                # Treat as optional and skip if no song chosen; insert if song chosen.
-                lyrics     = song.get("lyrics", [])
-                has_lyrics = any(it.get("text", "").strip() for it in lyrics)
-                if not has_lyrics or last_lyrics_shape_idx is None or next_insert_pos is None:
-                    print(
-                        f"[dynamic] SKIP '{label}' — slide_index is null and no song/reference. "
-                        f"Add isOptional:true to the structure JSON for this slot.",
-                        flush=True,
-                    )
-                    continue
-                slides_inserted = _fill_optional_slide(
-                    prs, next_insert_pos - 1, last_lyrics_shape_idx, song
-                )
-                slide_offset    += slides_inserted
-                next_insert_pos += slides_inserted
-                print(
-                    f"[dynamic] (fallback-optional) '{label}' → inserted {slides_inserted} slide(s)  "
-                    f"offset_now={slide_offset}",
-                    flush=True,
-                )
-                continue
-
-            actual_idx = slide_index + slide_offset
-
-            # Guard: slide index must be in bounds
-            if actual_idx >= len(prs.slides):
-                print(
-                    f"[dynamic] SKIP '{label}' — actual_idx={actual_idx} is out of range "
-                    f"(total slides now={len(prs.slides)}, offset={slide_offset}). "
-                    f"Check that the uploaded template has enough slides.",
-                    flush=True,
-                )
-                continue
-
+    for index in sorted(groups, reverse=True):
+        # Clone the untouched placeholder slide for each optional hymn.
+        # Filling in reverse keeps verses and titles in the selected order.
+        for position in reversed(range(len(groups[index]))):
+            song = groups[index][position]
+            target = index
+            if position:
+                _duplicate_slide(prs, index)
+                target += 1
             if formatting_mode == "fixed_split":
-                slides_used           = _fill_section_slide_fixed(
-                    prs, actual_idx, song, font_size_pt, chars_per_line, lines_per_slide
+                _fill_section_slide_fixed(
+                    prs, target, song, font_size_pt, chars_per_line, lines_per_slide
                 )
-                last_lyrics_shape_idx = None   # fixed_split path doesn't expose idx
-            else:  # auto_fit
-                lyrics      = song.get("lyrics", [])
-                verse_count = sum(
-                    1 for it in lyrics
-                    if "chorus" not in it.get("label", "").lower()
-                    and it.get("text", "").strip()
-                )
-                slides_used           = max(verse_count, 1)
-                returned_idx          = _fill_section_slide(prs, actual_idx, song)
-                last_lyrics_shape_idx = returned_idx   # None if no {{LYRICS}} found
+            else:
+                _fill_section_slide(prs, target, song)
 
-            next_insert_pos  = actual_idx + slides_used
-            slide_offset    += slides_used - 1
-            print(
-                f"[dynamic/{formatting_mode}] '{label}' → slide {actual_idx}  "
-                f"slides_used={slides_used}  offset_now={slide_offset}  "
-                f"total_slides_now={len(prs.slides)}",
-                flush=True,
-            )
 
-    print(f"[dynamic] DONE  final_slide_count={len(prs.slides)}", flush=True)
+class TemplateError(ValueError):
+    """A template configuration error safe to show to the user."""
 
 
 # ---------------------------------------------------------------------------
@@ -1015,7 +871,12 @@ def generate_presentation(
     template_bytes = io.BytesIO(resp.content)
 
     # 2. Open presentation
-    prs = Presentation(template_bytes)
+    try:
+        prs = Presentation(template_bytes)
+    except (BadZipFile, ValueError, KeyError) as exc:
+        raise TemplateError("The template URL did not return a valid PPTX file.") from exc
+    if not len(prs.slides):
+        raise TemplateError("The PowerPoint template contains no slides.")
 
     # 3. Cover page (slide 0) — replace {{DATE}}
     for shape in prs.slides[0].shapes:
@@ -1098,11 +959,14 @@ class handler(BaseHTTPRequestHandler):
 
         try:
             body = json.loads(raw)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             self._send_json_error(400, f"Invalid JSON: {exc}")
             return
 
         # ---- Generate PPT -------------------------------------------------
+        if not isinstance(body, dict) or not isinstance(body.get("template_url", ""), str):
+            self._send_json_error(400, "Expected a JSON object with a template URL.")
+            return
         template_url    = body.get("template_url", "").strip()
         date            = body.get("date", "")
         sections        = body.get("sections", [])
@@ -1114,7 +978,13 @@ class handler(BaseHTTPRequestHandler):
         # body.get(key, default) returns None (not the default) when key is present
         # but null, so we guard with `or`.
         raw_font  = body.get("fixed_font_size")
-        fixed_font_size = int(raw_font) if raw_font is not None else 36
+        try:
+            fixed_font_size = int(raw_font or 36) if formatting_mode == "fixed_split" else 36
+            if not 1 <= fixed_font_size <= 4000:
+                raise ValueError
+        except (ValueError, TypeError, OverflowError):
+            self._send_json_error(400, "Invalid fixed font size in the template settings.")
+            return
 
         if not template_url:
             self._send_json_error(400, "Missing required field: template_url")
@@ -1134,15 +1004,20 @@ class handler(BaseHTTPRequestHandler):
                 formatting_mode=formatting_mode,
                 fixed_font_size=fixed_font_size,
             )
-        except requests.HTTPError as exc:
-            msg = f"Failed to download template: {exc}"
-            print(f"[generate-ppt] ERROR: {msg}", flush=True)
-            self._send_json_error(502, msg)
+        except TemplateError as exc:
+            self._send_json_error(422, str(exc))
+            return
+        except requests.Timeout:
+            self._send_json_error(504, "The template download timed out. Please retry.")
+            return
+        except requests.RequestException as exc:
+            status = f" (HTTP {exc.response.status_code})" if exc.response is not None else ""
+            self._send_json_error(502, f"Could not download the template{status}. Check its storage URL.")
             return
         except Exception:
             tb = traceback.format_exc()
             print(f"[generate-ppt] TRACEBACK:\n{tb}", flush=True)
-            self._send_json_error(500, f"Presentation generation failed:\n{tb}")
+            self._send_json_error(500, "Could not process the PowerPoint template. Check the server logs.")
             return
 
         data = buf.read()
